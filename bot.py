@@ -1,26 +1,22 @@
 import asyncio
+import collections
 import logging
 import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import discord
+from discord import app_commands
 from discord.ext import commands, tasks
 
+import settings  # settings.py in the repo
+
 TOKEN = os.getenv("DISCORD_TOKEN")
-CHANNEL_ID = 1584829977033969685
-GUILD_ID = os.getenv("GUILD_ID")  # optional: instant sync
-
-WATCHDOG_INTERVAL = 30
-CONNECT_TIMEOUT = 30
-
+DEFAULT_CHANNEL_ID = 1584829977033969685
 if not TOKEN:
     raise RuntimeError("DISCORD_TOKEN environment variable is missing!")
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s",
-)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
 logger = logging.getLogger("DiscordVoiceBot")
 
 
@@ -48,151 +44,112 @@ def start_keep_alive():
 intents = discord.Intents.default()
 intents.message_content = True
 intents.members = True
-
 bot = commands.Bot(command_prefix="!", intents=intents)
 
-voice_lock = asyncio.Lock()
-_commands_synced = False
+locks = collections.defaultdict(asyncio.Lock)  # one per server
+misses = collections.Counter()
+synced_once = False
 
 
-async def cleanup_voice(guild: discord.Guild):
-    voice_client = guild.voice_client
-    if voice_client is None:
-        return
-    logger.warning("Cleaning up old voice connection...")
-    try:
-        await voice_client.disconnect(force=True)
-    except Exception as error:
-        logger.warning("Voice disconnect failed: %s", error)
+def target_id(guild):
+    value = settings.get(f"voice:{guild.id}")
+    if value is None:  # nothing chosen yet: only the main server has a default
+        return DEFAULT_CHANNEL_ID if guild.get_channel(DEFAULT_CHANNEL_ID) else None
+    return value or None  # 0 means "leave"
+
+
+async def ensure_voice(guild, force=False):
+    async with locks[guild.id]:
         try:
-            voice_client.cleanup()
-        except Exception as cleanup_error:
-            logger.error("Voice cleanup failed: %s", cleanup_error)
-
-
-async def ensure_voice_connection():
-    async with voice_lock:
-        try:
-            channel = bot.get_channel(CHANNEL_ID)
-            if channel is None:
-                channel = await bot.fetch_channel(CHANNEL_ID)
-
+            channel = guild.get_channel(target_id(guild) or 0)
+            vc = guild.voice_client
             if not isinstance(channel, discord.VoiceChannel):
-                logger.error("Configured channel is not a voice channel.")
-                return
-
-            guild = channel.guild
-            voice_client = guild.voice_client
-
-            if voice_client and voice_client.is_connected():
-                if voice_client.channel and voice_client.channel.id == CHANNEL_ID:
-                    return
-                logger.warning("Bot is in the wrong channel. Moving...")
-                try:
-                    await voice_client.move_to(channel)
-                    logger.info("Moved to the correct voice channel.")
-                    return
-                except Exception as error:
-                    logger.warning("Move failed: %s", error)
-                    await cleanup_voice(guild)
-            elif voice_client is not None:
-                logger.warning("Detected disconnected/stale VoiceClient.")
-                await cleanup_voice(guild)
-
-            me = guild.me
-            if me is None:
-                logger.warning("Bot member not available in guild yet.")
-                return
-
-            permissions = channel.permissions_for(me)
-            if not permissions.view_channel:
-                logger.error("Missing View Channel permission.")
-                return
-            if not permissions.connect:
-                logger.error("Missing Connect permission.")
-                return
-
-            logger.info("Connecting to voice channel: %s", channel.name)
-            await asyncio.wait_for(
-                channel.connect(reconnect=True, self_deaf=True),
-                timeout=CONNECT_TIMEOUT,
-            )
-            logger.info("Successfully connected to: %s", channel.name)
-
-        except discord.NotFound:
-            logger.error("Voice channel not found.")
-        except discord.Forbidden:
-            logger.error("Discord permission denied. Check channel permissions.")
-        except discord.ClientException as error:
-            logger.error("Discord client connection error: %s", error)
-        except asyncio.TimeoutError:
-            logger.error("Voice connection timed out.")
-        except discord.HTTPException as error:
-            logger.error("Discord HTTP error: %s", error)
-        except Exception:
-            logger.exception("Unexpected voice connection error.")
+                return False
+            if vc and vc.is_connected():
+                misses[guild.id] = 0
+                if vc.channel.id != channel.id:
+                    await vc.move_to(channel)
+                return True
+            if vc and not force:  # let discord.py retry by itself once
+                misses[guild.id] += 1
+                if misses[guild.id] < 2:
+                    return False
+            if vc:
+                await vc.disconnect(force=True)
+            perms = channel.permissions_for(guild.me)
+            if not (perms.view_channel and perms.connect):
+                logger.error("Missing permissions in %s", guild.name)
+                return False
+            await channel.connect(timeout=30, reconnect=True, self_deaf=True)
+            logger.info("Connected to %s in %s", channel.name, guild.name)
+            return True
+        except Exception as error:
+            logger.warning("Voice error in %s: %r", guild.name, error)
+            return False
 
 
-@tasks.loop(seconds=WATCHDOG_INTERVAL)
+@tasks.loop(seconds=30)
 async def voice_watchdog():
-    logger.info("Running voice connection watchdog...")
-    await ensure_voice_connection()
+    await asyncio.gather(*(ensure_voice(g) for g in bot.guilds))
 
 
-@voice_watchdog.before_loop
-async def before_watchdog():
-    await bot.wait_until_ready()
+@bot.tree.command(name="voice-set", description="اختر الروم الصوتي اللي يقعد فيه البوت")
+@app_commands.describe(channel="الروم الصوتي")
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.checks.has_permissions(manage_guild=True)
+async def voice_set(interaction: discord.Interaction, channel: discord.VoiceChannel):
+    await interaction.response.defer(ephemeral=True)
+    saved = await settings.put(f"voice:{interaction.guild.id}", channel.id)
+    ok = await ensure_voice(interaction.guild, force=True)
+    text = f"دخلت {channel.mention} ✅" if ok else "ما قدرت أدخل، تأكد من صلاحيات View Channel و Connect."
+    if not saved:
+        text += "\n⚠️ الاختيار مؤقت ويضيع بعد إعادة التشغيل."
+    await interaction.followup.send(text, ephemeral=True)
 
 
-@bot.tree.command(name="voice-status", description="Show bot voice connection status")
+@bot.tree.command(name="voice-leave", description="طلع البوت من الروم الصوتي")
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.checks.has_permissions(manage_guild=True)
+async def voice_leave(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    await settings.put(f"voice:{interaction.guild.id}", 0)
+    async with locks[interaction.guild.id]:
+        if interaction.guild.voice_client:
+            await interaction.guild.voice_client.disconnect(force=True)
+    await interaction.followup.send("طلعت من الروم 👋", ephemeral=True)
+
+
+@bot.tree.command(name="voice-status", description="حالة البوت الصوتية")
+@app_commands.guild_only()
 async def voice_status(interaction: discord.Interaction):
-    guild = interaction.guild
-    vc = guild.voice_client if guild else None
-
-    if vc and vc.is_connected() and vc.channel:
-        await interaction.response.send_message(f"Connected to **{vc.channel.name}**.")
+    vc = interaction.guild.voice_client
+    if vc and vc.is_connected():
+        text = f"متصل في {vc.channel.mention} ✅"
     else:
-        await interaction.response.send_message("Not connected to a voice channel.")
+        text = "مو متصل. استخدم /voice-set واختر روم."
+    await interaction.response.send_message(text, ephemeral=True)
 
 
 @bot.event
 async def on_ready():
-    global _commands_synced
-    logger.info("Logged in as %s (%s)", bot.user, bot.user.id)
-
-    if not _commands_synced:
+    global synced_once
+    logger.info("Logged in as %s in %d servers", bot.user, len(bot.guilds))
+    if not synced_once:
         try:
-            if GUILD_ID:
-                guild_obj = discord.Object(id=int(GUILD_ID))
-                bot.tree.copy_global_to(guild=guild_obj)
-                synced = await bot.tree.sync(guild=guild_obj)
-                logger.info("Synced %d slash commands to guild %s.", len(synced), GUILD_ID)
-            else:
-                synced = await bot.tree.sync()
-                logger.info("Synced %d global slash commands.", len(synced))
-            _commands_synced = True
+            synced = await bot.tree.sync()
+            synced_once = True
+            logger.info("Synced %d global slash commands.", len(synced))
         except Exception as error:
             logger.error("Failed to sync slash commands: %s", error)
-
     if not voice_watchdog.is_running():
         voice_watchdog.start()
-
-    await ensure_voice_connection()
-
-
-@bot.event
-async def on_disconnect():
-    logger.warning("Discord Gateway disconnected. Waiting for reconnection...")
-
-
-@bot.event
-async def on_resumed():
-    logger.info("Discord Gateway session resumed.")
-    await ensure_voice_connection()
 
 
 async def main():
     start_keep_alive()
+    await settings.load()
     async with bot:
         await bot.start(TOKEN, reconnect=True)
 
