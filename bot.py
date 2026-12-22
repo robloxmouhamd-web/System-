@@ -13,29 +13,28 @@ from discord.ext import commands, tasks
 import settings
 
 
-# =========================
-# الإعدادات الأساسية
-# =========================
+# =====================================
+# VRX SYSTEM - CONFIGURATION
+# =====================================
 
 TOKEN = os.getenv("DISCORD_TOKEN")
 DEFAULT_CHANNEL_ID = 1584829977033969685
 
 if not TOKEN:
-    raise RuntimeError(
-        "DISCORD_TOKEN environment variable is missing!"
-    )
+    raise RuntimeError("DISCORD_TOKEN is missing in Render Environment")
+
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s"
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s"
 )
 
 logger = logging.getLogger("VRX")
 
 
-# =========================
-# Render Health Server
-# =========================
+# =====================================
+# RENDER HEALTH SERVER
+# =====================================
 
 class HealthHandler(BaseHTTPRequestHandler):
 
@@ -53,6 +52,7 @@ class HealthHandler(BaseHTTPRequestHandler):
 
 
 def start_keep_alive():
+
     port = int(os.environ.get("PORT", 10000))
 
     server = ThreadingHTTPServer(
@@ -60,17 +60,19 @@ def start_keep_alive():
         HealthHandler
     )
 
-    threading.Thread(
+    thread = threading.Thread(
         target=server.serve_forever,
         daemon=True
-    ).start()
+    )
 
-    logger.info("Health server running on port %s", port)
+    thread.start()
+
+    logger.info("Render health server started on port %s", port)
 
 
-# =========================
-# Discord Intents
-# =========================
+# =====================================
+# DISCORD INTENTS
+# =====================================
 
 intents = discord.Intents.default()
 
@@ -79,28 +81,45 @@ intents.members = True
 intents.voice_states = True
 
 
-# =========================
-# Bot Class
-# =========================
+# =====================================
+# BOT CLASS
+# =====================================
 
 class VRXBot(commands.Bot):
 
     async def setup_hook(self):
 
-        # تحميل إعدادات قاعدة البيانات
+        logger.info("Loading database settings...")
+
         await settings.load()
 
-        # تحميل أنظمة البوت
-        await self.load_extension("cogs.logs")
-        await self.load_extension("cogs.general")
+        logger.info("Loading extensions...")
 
-        # لا تحمّل cogs.voice لأنه يحتوي
-        # على أوامر صوت مكررة موجودة هنا.
+        extensions = [
+            "cogs.logs",
+            "cogs.general",
+            "cogs.moderation",
+        ]
+
+        for extension in extensions:
+
+            try:
+                await self.load_extension(extension)
+                logger.info("Loaded: %s", extension)
+
+            except Exception:
+
+                logger.exception(
+                    "Failed to load extension: %s",
+                    extension
+                )
+
+                raise
 
         synced = await self.tree.sync()
 
         logger.info(
-            "Synced %s slash commands",
+            "Successfully synced %s application commands",
             len(synced)
         )
 
@@ -111,9 +130,9 @@ bot = VRXBot(
 )
 
 
-# =========================
-# Voice Connection System
-# =========================
+# =====================================
+# VOICE CONNECTION SYSTEM
+# =====================================
 
 locks = collections.defaultdict(asyncio.Lock)
 misses = collections.Counter()
@@ -124,11 +143,10 @@ def target_id(guild):
     value = settings.get(f"voice:{guild.id}")
 
     if value is None:
-        return (
-            DEFAULT_CHANNEL_ID
-            if guild.get_channel(DEFAULT_CHANNEL_ID)
-            else None
-        )
+
+        channel = guild.get_channel(DEFAULT_CHANNEL_ID)
+
+        return channel.id if channel else None
 
     return value or None
 
@@ -138,14 +156,19 @@ async def ensure_voice(guild, force=False):
     async with locks[guild.id]:
 
         try:
-            channel = guild.get_channel(
-                target_id(guild) or 0
-            )
 
-            vc = guild.voice_client
+            channel_id = target_id(guild)
+
+            if not channel_id:
+                return False
+
+            channel = guild.get_channel(channel_id)
 
             if not isinstance(channel, discord.VoiceChannel):
+                logger.warning("Configured voice channel not found")
                 return False
+
+            vc = guild.voice_client
 
             if vc and vc.is_connected():
 
@@ -164,24 +187,21 @@ async def ensure_voice(guild, force=False):
                     return False
 
             if vc:
+
                 await vc.disconnect(force=True)
 
             me = guild.me
 
             if me is None:
-                logger.error(
-                    "Could not find bot member in %s",
-                    guild.name
-                )
                 return False
 
-            perms = channel.permissions_for(me)
+            permissions = channel.permissions_for(me)
 
-            if not (perms.view_channel and perms.connect):
+            if not permissions.view_channel or not permissions.connect:
 
                 logger.error(
                     "Missing voice permissions in %s",
-                    guild.name
+                    channel.name
                 )
 
                 return False
@@ -193,7 +213,7 @@ async def ensure_voice(guild, force=False):
             )
 
             logger.info(
-                "Connected to %s",
+                "Connected to voice channel: %s",
                 channel.name
             )
 
@@ -204,25 +224,25 @@ async def ensure_voice(guild, force=False):
         except Exception:
 
             logger.exception(
-                "Voice error in %s",
-                guild.name
+                "Voice connection failed in guild %s",
+                guild.id
             )
 
             return False
 
 
-# =========================
-# Voice Watchdog
-# =========================
+# =====================================
+# VOICE WATCHDOG
+# =====================================
 
 @tasks.loop(seconds=30)
 async def voice_watchdog():
 
     await asyncio.gather(
-        *(
+        *[
             ensure_voice(guild)
             for guild in bot.guilds
-        )
+        ]
     )
 
 
@@ -232,17 +252,15 @@ async def before_voice_watchdog():
     await bot.wait_until_ready()
 
 
-# =========================
-# Voice Commands
-# =========================
+# =====================================
+# VOICE COMMANDS
+# =====================================
 
 @bot.tree.command(
     name="voice-set",
     description="اختر الروم الصوتي للبوت"
 )
-@app_commands.describe(
-    channel="اختر رومًا صوتيًا"
-)
+@app_commands.describe(channel="اختر رومًا صوتيًا")
 @app_commands.guild_only()
 @app_commands.default_permissions(manage_guild=True)
 @app_commands.checks.has_permissions(manage_guild=True)
@@ -258,24 +276,25 @@ async def voice_set(
         channel.id
     )
 
-    ok = await ensure_voice(
+    connected = await ensure_voice(
         interaction.guild,
         force=True
     )
 
-    message = (
-        f"دخلت {channel.mention} ✅"
-        if ok
-        else (
-            "لم أستطع الدخول. تحقق من صلاحيات "
+    if connected:
+
+        message = f"تم الاتصال بـ {channel.mention} بنجاح."
+
+    else:
+
+        message = (
+            "تعذر الاتصال بالقناة. تحقق من صلاحيات "
             "View Channel و Connect."
         )
-    )
 
     if not saved:
-        message += (
-            "\n⚠️ الحفظ مؤقت بسبب مشكلة قاعدة البيانات."
-        )
+
+        message += "\nتنبيه: لم يتم تأكيد حفظ الإعداد في قاعدة البيانات."
 
     await interaction.followup.send(
         message,
@@ -290,9 +309,7 @@ async def voice_set(
 @app_commands.guild_only()
 @app_commands.default_permissions(manage_guild=True)
 @app_commands.checks.has_permissions(manage_guild=True)
-async def voice_leave(
-    interaction: discord.Interaction
-):
+async def voice_leave(interaction: discord.Interaction):
 
     await interaction.response.defer(ephemeral=True)
 
@@ -303,13 +320,14 @@ async def voice_leave(
 
     async with locks[interaction.guild.id]:
 
-        if interaction.guild.voice_client:
-            await interaction.guild.voice_client.disconnect(
-                force=True
-            )
+        vc = interaction.guild.voice_client
+
+        if vc:
+
+            await vc.disconnect(force=True)
 
     await interaction.followup.send(
-        "خرجت من الروم الصوتي.",
+        "غادرت الروم الصوتي.",
         ephemeral=True
     )
 
@@ -319,21 +337,17 @@ async def voice_leave(
     description="عرض حالة اتصال البوت"
 )
 @app_commands.guild_only()
-async def voice_status(
-    interaction: discord.Interaction
-):
+async def voice_status(interaction: discord.Interaction):
 
     vc = interaction.guild.voice_client
 
     if vc and vc.is_connected():
 
-        message = (
-            f"متصل في {vc.channel.mention} ✅"
-        )
+        message = f"متصل في {vc.channel.mention}"
 
     else:
 
-        message = "غير متصل حاليًا."
+        message = "البوت غير متصل بالصوت حاليًا."
 
     await interaction.response.send_message(
         message,
@@ -348,51 +362,110 @@ async def voice_status(
 @app_commands.guild_only()
 @app_commands.default_permissions(manage_guild=True)
 @app_commands.checks.has_permissions(manage_guild=True)
-async def voice_reconnect(
-    interaction: discord.Interaction
-):
+async def voice_reconnect(interaction: discord.Interaction):
 
     await interaction.response.defer(ephemeral=True)
 
-    ok = await ensure_voice(
+    connected = await ensure_voice(
         interaction.guild,
         force=True
     )
 
     await interaction.followup.send(
-        "تم الاتصال بنجاح ✅"
-        if ok
-        else "فشل الاتصال ❌",
+        "تم الاتصال بنجاح."
+        if connected
+        else "فشل الاتصال. تحقق من إعدادات الصوت.",
         ephemeral=True
     )
 
 
-# =========================
-# Bot Ready
-# =========================
+# =====================================
+# BOT READY
+# =====================================
 
 @bot.event
 async def on_ready():
 
     logger.info(
-        "Logged in as %s in %s servers",
-        bot.user,
+        "VRX System online: %s",
+        bot.user
+    )
+
+    logger.info(
+        "Connected to %s servers",
         len(bot.guilds)
     )
 
     if not voice_watchdog.is_running():
+
         voice_watchdog.start()
 
 
-# =========================
-# Start Bot
-# =========================
+# =====================================
+# APPLICATION COMMAND ERROR HANDLER
+# =====================================
+
+@bot.tree.error
+async def on_app_command_error(
+    interaction: discord.Interaction,
+    error: app_commands.AppCommandError
+):
+
+    logger.error(
+        "Application command error: %s",
+        error,
+        exc_info=error
+    )
+
+    if isinstance(
+        error,
+        app_commands.MissingPermissions
+    ):
+
+        message = "ليس لديك الصلاحيات اللازمة لهذا الأمر."
+
+    elif isinstance(
+        error,
+        app_commands.BotMissingPermissions
+    ):
+
+        message = "البوت لا يملك الصلاحيات اللازمة."
+
+    else:
+
+        message = "حدث خطأ أثناء تنفيذ الأمر. راجع سجل Render."
+
+    try:
+
+        if interaction.response.is_done():
+
+            await interaction.followup.send(
+                message,
+                ephemeral=True
+            )
+
+        else:
+
+            await interaction.response.send_message(
+                message,
+                ephemeral=True
+            )
+
+    except discord.HTTPException:
+
+        logger.exception("Could not send command error response")
+
+
+# =====================================
+# START
+# =====================================
 
 async def main():
 
     start_keep_alive()
 
     async with bot:
+
         await bot.start(
             TOKEN,
             reconnect=True
@@ -402,6 +475,7 @@ async def main():
 if __name__ == "__main__":
 
     asyncio.run(main())
+
 
 
 
