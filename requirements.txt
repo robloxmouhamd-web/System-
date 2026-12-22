@@ -1,4 +1,4 @@
-discord.py[voice]>=2.7,<3
-davey>=0.1.6,<0.2
+discord.py[voice]>=2.5,<3
 asyncpg>=0.29,<1
+
 
