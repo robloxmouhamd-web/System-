@@ -1,11 +1,29 @@
-
 import os
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import discord
 from discord.ext import commands
 
 # Bot configuration
 TOKEN = os.getenv("DISCORD_TOKEN")
 CHANNEL_ID = 1584829977033969685
+
+# Lightweight HTTP server for Render Web Service port check
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(b"Bot is alive")
+
+    def log_message(self, format, *args):
+        return  # Silence HTTP access logs
+
+def start_keep_alive():
+    port = int(os.environ.get("PORT", 10000))
+    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
 
 intents = discord.Intents.default()
 
@@ -57,4 +75,6 @@ if not TOKEN:
         "DISCORD_TOKEN environment variable is missing!"
     )
 
+start_keep_alive()
 bot.run(TOKEN)
+
