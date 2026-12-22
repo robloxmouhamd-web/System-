@@ -2,55 +2,65 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-import settings
+
+class RoleButton(discord.ui.Button):
+    def __init__(self, role: discord.Role):
+        super().__init__(
+            label=role.name,
+            style=discord.ButtonStyle.secondary,
+            custom_id=f"role_toggle_{role.id}",
+        )
+        self.role_id = role.id
+
+    async def callback(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        if not guild or not isinstance(interaction.user, discord.Member):
+            return
+        role = guild.get_role(self.role_id)
+        if not role:
+            await interaction.response.send_message("الرتبة غير موجودة.", ephemeral=True)
+            return
+
+        if role in interaction.user.roles:
+            await interaction.user.remove_roles(role)
+            await interaction.response.send_message(f"تم إزالة {role.mention}.", ephemeral=True)
+        else:
+            await interaction.user.add_roles(role)
+            await interaction.response.send_message(f"تم إعطاؤك {role.mention}.", ephemeral=True)
 
 
-class LogsCog(commands.Cog):
-    def __init__(self, bot):
+class RolePanelView(discord.ui.View):
+    def __init__(self, roles: list[discord.Role]):
+        super().__init__(timeout=None)
+        for role in roles:
+            self.add_item(RoleButton(role))
+
+
+class RolesCog(commands.Cog):
+    def __init__(self, bot: commands.Bot):
         self.bot = bot
 
-    async def send(self, guild, title, color, fields):
-        channel = guild.get_channel(settings.get(f"logs:{guild.id}", 0))
-        if not isinstance(channel, discord.TextChannel):
-            return
-        embed = discord.Embed(title=title, color=color)
-        for name, value in fields:
-            embed.add_field(name=name, value=(value or "*بدون نص*")[:1024], inline=False)
-        try:
-            await channel.send(embed=embed)
-        except discord.HTTPException:
-            pass
-
-    @app_commands.command(name="logs-set", description="تحديد روم السجل")
+    @app_commands.command(name="role-panel", description="إنشاء لوحة أزرار للرتب")
     @app_commands.guild_only()
     @app_commands.checks.has_permissions(administrator=True)
-    async def logs_set(self, interaction: discord.Interaction, channel: discord.TextChannel):
-        await interaction.response.defer(ephemeral=True)
-        saved = await settings.put(f"logs:{interaction.guild_id}", channel.id)
-        note = "محفوظ بشكل دائم ✅" if saved else "مؤقت، يضيع بعد إعادة التشغيل ⚠️"
-        await interaction.followup.send(f"روم اللوقز: {channel.mention} ({note})", ephemeral=True)
-
-    @commands.Cog.listener()
-    async def on_member_join(self, m):
-        await self.send(m.guild, "دخول عضو", discord.Color.green(), [("العضو", f"{m.mention} (`{m.id}`)")])
-
-    @commands.Cog.listener()
-    async def on_member_remove(self, m):
-        await self.send(m.guild, "خروج عضو", discord.Color.orange(), [("العضو", f"{m.mention} (`{m.id}`)")])
-
-    @commands.Cog.listener()
-    async def on_message_delete(self, m):
-        if m.guild and not m.author.bot:
-            await self.send(m.guild, "حذف رسالة", discord.Color.red(),
-                            [("العضو", m.author.mention), ("الروم", m.channel.mention), ("المحتوى", m.content)])
-
-    @commands.Cog.listener()
-    async def on_message_edit(self, before, after):
-        if before.guild and not before.author.bot and before.content != after.content:
-            await self.send(before.guild, "تعديل رسالة", discord.Color.blue(),
-                            [("العضو", before.author.mention), ("الروم", before.channel.mention),
-                             ("قبل", before.content), ("بعد", after.content)])
+    async def role_panel(
+        self,
+        interaction: discord.Interaction,
+        role1: discord.Role,
+        role2: discord.Role | None = None,
+        role3: discord.Role | None = None,
+    ):
+        roles = [r for r in (role1, role2, role3) if r is not None]
+        embed = discord.Embed(
+            title="اختر رتبك",
+            description="اضغط على الزر لأخذ الرتبة أو إزالتها:",
+            color=discord.Color.blue(),
+        )
+        if isinstance(interaction.channel, discord.TextChannel):
+            await interaction.channel.send(embed=embed, view=RolePanelView(roles))
+        await interaction.response.send_message("تم إرسال اللوحة.", ephemeral=True)
 
 
-async def setup(bot):
-    await bot.add_cog(LogsCog(bot))
+async def setup(bot: commands.Bot):
+    await bot.add_cog(RolesCog(bot))
+
