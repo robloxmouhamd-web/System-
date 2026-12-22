@@ -12,7 +12,7 @@ from discord.ext import commands, tasks
 # ==========================================
 
 TOKEN = os.getenv("DISCORD_TOKEN")
-CHANNEL_ID = 158482997703396985
+CHANNEL_ID = 1584829977033969685
 GUILD_ID = os.getenv("GUILD_ID")  # اختياري: حط ID السيرفر لو تبي مزامنة فورية
 
 WATCHDOG_INTERVAL = 30
