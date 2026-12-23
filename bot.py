@@ -158,7 +158,7 @@ async def on_app_command_error(interaction, error):
 
 @bot.event
 async def setup_hook():
-    for name in ("general", "logs", "moderation"):
+    for name in ("general", "logs", "moderation", "extras", "capsule", "fun"):
         try:
             await bot.load_extension(f"cogs.{name}")
             logger.info("Loaded cog: %s", name)
@@ -184,4 +184,5 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
